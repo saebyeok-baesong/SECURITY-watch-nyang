@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+tests/
+scripts/
+src/
+.env
+*.md
+uv.lock
+pyproject.toml
+.python-version
+.gitignore
