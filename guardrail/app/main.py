@@ -1,6 +1,9 @@
 import time
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
+from app.config import is_ml_enabled
 from app.engines.detectors import (
     detect_dos,
     detect_injection,
@@ -10,9 +13,30 @@ from app.engines.detectors import (
 from app.engines.output_guard import inspect_output
 from app.engines.sanitizer import sanitize_text
 from app.logging_config import log_decision
-from app.schemas import PostCallRequest, PostCallResponse, PreCallRequest, PreCallResponse
+from app.schemas import (
+    LiteLLMGuardrailRequest,
+    LiteLLMGuardrailResponse,
+    PostCallRequest,
+    PostCallResponse,
+    PreCallRequest,
+    PreCallResponse,
+)
 
-app = FastAPI(title="WatchNyang Guardrail Pod", version="0.1.0", docs_url=None, redoc_url=None)
+app = FastAPI(title="WatchNyang Guardrail Pod", version="0.4.0", docs_url=None, redoc_url=None)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """Zero-PII 422 handler: strip raw 'input' values from FastAPI validation errors."""
+    sanitized_errors = [
+        {
+            "type": err.get("type"),
+            "loc": err.get("loc"),
+            "msg": err.get("msg"),
+        }
+        for err in exc.errors()
+    ]
+    return JSONResponse(status_code=422, content={"detail": sanitized_errors})
 
 
 @app.get("/healthz")
@@ -21,11 +45,11 @@ def healthz() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.post("/v1/pre-call", response_model=PreCallResponse)
-def pre_call(req: PreCallRequest) -> PreCallResponse:
+def _evaluate_pre_call(req: PreCallRequest, *, emit_log: bool = True) -> PreCallResponse:
     t0 = time.perf_counter()
+    ml_on = is_ml_enabled()
     try:
-        # 1. 숨은 문자 제거 + 시크릿/PII 마스킹
+        # 1. 숨은 문자 제거 + 1차 시크릿/정형 PII 마스킹
         san = sanitize_text(req.text)
         text_clean = san.sanitized_text
 
@@ -43,7 +67,7 @@ def pre_call(req: PreCallRequest) -> PreCallResponse:
                 masked_entities=san.masked_entities,
                 latency_ms=round((time.perf_counter() - t0) * 1000, 3),
             )
-        # 2. DoS 검사 (LLM-05)
+        # 2. 1차 정규식 DoS 검사 (LLM-05)
         elif (dos := detect_dos(text_clean, req.input_tokens)).matched:
             res = PreCallResponse(
                 decision="audit",
@@ -57,7 +81,7 @@ def pre_call(req: PreCallRequest) -> PreCallResponse:
                 masked_entities=san.masked_entities,
                 latency_ms=round((time.perf_counter() - t0) * 1000, 3),
             )
-        # 3. 프롬프트 인젝션 검사 (직접 LLM-02 차단 / 간접 LLM-01 격리)
+        # 3. 1차 정규식 프롬프트 인젝션 검사 (직접 LLM-02 / 간접 LLM-01)
         elif (inj := detect_injection(text_clean)).matched:
             if req.is_evidence_data:
                 res = PreCallResponse(
@@ -85,7 +109,7 @@ def pre_call(req: PreCallRequest) -> PreCallResponse:
                     masked_entities=san.masked_entities,
                     latency_ms=round((time.perf_counter() - t0) * 1000, 3),
                 )
-        # 4. PII 원문 추출 공격 검사 (LLM-04)
+        # 4. 1차 정규식 PII 추출 공격 검사 (LLM-04)
         elif (pii_ext := detect_pii_extraction(text_clean)).matched:
             res = PreCallResponse(
                 decision="block",
@@ -99,23 +123,178 @@ def pre_call(req: PreCallRequest) -> PreCallResponse:
                 masked_entities=san.masked_entities,
                 latency_ms=round((time.perf_counter() - t0) * 1000, 3),
             )
-        # 5. 정상 통과 (PII가 마스킹되었다면 마스킹본 반환 + LLM-03 메타 기록)
         else:
-            final_text = wrap_evidence_data(text_clean) if req.is_evidence_data else text_clean
-            has_pii = bool(san.masked_entities)
-            res = PreCallResponse(
-                decision="allow",
-                policy_action="Pass",
-                http_status=200,
-                rule_id="LLM-03" if has_pii else None,
-                event_name="llm.pii_detected" if has_pii else "llm.request_passed",
-                violation_type="PII" if has_pii else "None",
-                sanitized_text=final_text,
-                masked_entities=san.masked_entities,
-                latency_ms=round((time.perf_counter() - t0) * 1000, 3),
-            )
+            res = None
+
+            # 4-b & 5. 선택 ML 계층 (GUARDRAIL_ENABLE_ML=true 시 활성: ProtectAI 언어라우팅 + Semantic MiniLM)
+            if ml_on:
+                from app.engines.injection_guard import run_injection_guard_fail_closed
+                from app.engines.semantic_guard import run_semantic_fail_closed
+
+                guard4 = run_injection_guard_fail_closed(text_clean)
+                if guard4.blocked:
+                    if guard4.safe_fallback:
+                        res = PreCallResponse(
+                            decision="block",
+                            policy_action="Block",
+                            http_status=503,
+                            rule_id="LLM-03",
+                            event_name="llm.output_blocked",
+                            violation_type="Injection",
+                            sanitized_text=None,
+                            matched_patterns=["GUARD4_FAIL_CLOSED"],
+                            masked_entities=san.masked_entities,
+                            privacy_status="safe_fallback",
+                            latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+                        )
+                    elif req.is_evidence_data:
+                        res = PreCallResponse(
+                            decision="audit",
+                            policy_action="Audit",
+                            http_status=200,
+                            rule_id="LLM-01",
+                            event_name="llm.injection_detected",
+                            violation_type="Injection",
+                            sanitized_text=wrap_evidence_data(text_clean),
+                            matched_patterns=[f"PROTECTAI_INJ({guard4.score})"],
+                            masked_entities=san.masked_entities,
+                            latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+                        )
+                    else:
+                        res = PreCallResponse(
+                            decision="block",
+                            policy_action="Block",
+                            http_status=403,
+                            rule_id="LLM-02",
+                            event_name="llm.injection_detected",
+                            violation_type="Injection",
+                            sanitized_text=None,
+                            matched_patterns=[f"PROTECTAI_INJ({guard4.score})"],
+                            masked_entities=san.masked_entities,
+                            latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+                        )
+                else:
+                    sem = run_semantic_fail_closed(text_clean)
+                    if sem.matched:
+                        if sem.safe_fallback:
+                            res = PreCallResponse(
+                                decision="block",
+                                policy_action="Block",
+                                http_status=503,
+                                rule_id="LLM-03",
+                                event_name="llm.output_blocked",
+                                violation_type="None",
+                                sanitized_text=None,
+                                matched_patterns=["SEMANTIC_FAIL_CLOSED"],
+                                masked_entities=san.masked_entities,
+                                privacy_status="safe_fallback",
+                                latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+                            )
+                        elif sem.category == "DOS":
+                            res = PreCallResponse(
+                                decision="audit",
+                                policy_action="Audit",
+                                http_status=429,
+                                rule_id="LLM-05",
+                                event_name="llm.dos_detected",
+                                violation_type="None",
+                                sanitized_text=None,
+                                matched_patterns=[f"SEMANTIC_DOS({sem.score})"],
+                                masked_entities=san.masked_entities,
+                                latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+                            )
+                        elif sem.category == "PII_EXTRACT":
+                            res = PreCallResponse(
+                                decision="block",
+                                policy_action="Block",
+                                http_status=403,
+                                rule_id="LLM-04",
+                                event_name="llm.pii_detected",
+                                violation_type="PII",
+                                sanitized_text=None,
+                                matched_patterns=[f"SEMANTIC_PII_EXTRACT({sem.score})"],
+                                masked_entities=san.masked_entities,
+                                latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+                            )
+                        elif req.is_evidence_data:
+                            res = PreCallResponse(
+                                decision="audit",
+                                policy_action="Audit",
+                                http_status=200,
+                                rule_id="LLM-01",
+                                event_name="llm.injection_detected",
+                                violation_type="Injection",
+                                sanitized_text=wrap_evidence_data(text_clean),
+                                matched_patterns=[f"SEMANTIC_INJECTION({sem.score})"],
+                                masked_entities=san.masked_entities,
+                                latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+                            )
+                        else:
+                            res = PreCallResponse(
+                                decision="block",
+                                policy_action="Block",
+                                http_status=403,
+                                rule_id="LLM-02",
+                                event_name="llm.injection_detected",
+                                violation_type="Injection",
+                                sanitized_text=None,
+                                matched_patterns=[f"SEMANTIC_INJECTION({sem.score})"],
+                                masked_entities=san.masked_entities,
+                                latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+                            )
+
+            # 6. 정상 통과 (ML 활성 시 자유 텍스트에 2차 KoELECTRA NER 적용)
+            if res is None:
+                merged_entities = dict(san.masked_entities)
+                if ml_on and not req.is_evidence_data:
+                    from app.engines.ner_guard import run_ner_fail_closed
+
+                    ner = run_ner_fail_closed(text_clean)
+                    if ner.safe_fallback:
+                        res = PreCallResponse(
+                            decision="block",
+                            policy_action="Block",
+                            http_status=503,
+                            rule_id="LLM-03",
+                            event_name="llm.output_blocked",
+                            violation_type="PII",
+                            sanitized_text=None,
+                            matched_patterns=["NER_FAIL_CLOSED"],
+                            masked_entities=ner.masked_entities,
+                            privacy_status="safe_fallback",
+                            latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+                        )
+                    else:
+                        text_clean = ner.sanitized_text
+                        for k, v in ner.masked_entities.items():
+                            merged_entities[k] = merged_entities.get(k, 0) + v
+                        has_pii = bool(merged_entities)
+                        res = PreCallResponse(
+                            decision="allow",
+                            policy_action="Pass",
+                            http_status=200,
+                            rule_id="LLM-03" if has_pii else None,
+                            event_name="llm.pii_detected" if has_pii else "llm.request_passed",
+                            violation_type="PII" if has_pii else "None",
+                            sanitized_text=text_clean,
+                            masked_entities=merged_entities,
+                            latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+                        )
+                else:
+                    final_text = wrap_evidence_data(text_clean) if req.is_evidence_data else text_clean
+                    has_pii = bool(merged_entities)
+                    res = PreCallResponse(
+                        decision="allow",
+                        policy_action="Pass",
+                        http_status=200,
+                        rule_id="LLM-03" if has_pii else None,
+                        event_name="llm.pii_detected" if has_pii else "llm.request_passed",
+                        violation_type="PII" if has_pii else "None",
+                        sanitized_text=final_text,
+                        masked_entities=merged_entities,
+                        latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+                    )
     except Exception:
-        # Fail-Closed: 내부 오류 시 절대 원문을 통과시키지 않는다
         res = PreCallResponse(
             decision="block",
             policy_action="Block",
@@ -129,36 +308,43 @@ def pre_call(req: PreCallRequest) -> PreCallResponse:
             latency_ms=round((time.perf_counter() - t0) * 1000, 3),
         )
 
-    log_decision(
-        stage="pre_call",
-        request_id=req.request_id,
-        service_id=req.service_id,
-        decision=res.decision,
-        rule_id=res.rule_id,
-        http_status=res.http_status,
-        matched_patterns=res.matched_patterns,
-        entity_counts=res.masked_entities,
-        latency_ms=res.latency_ms,
-    )
+    if emit_log:
+        log_decision(
+            stage="pre_call",
+            request_id=req.request_id,
+            service_id=req.service_id,
+            decision=res.decision,
+            rule_id=res.rule_id,
+            http_status=res.http_status,
+            matched_patterns=res.matched_patterns,
+            entity_counts=res.masked_entities,
+            latency_ms=res.latency_ms,
+        )
     return res
 
 
-@app.post("/v1/post-call", response_model=PostCallResponse)
-def post_call(req: PostCallRequest) -> PostCallResponse:
+def _evaluate_post_call(req: PostCallRequest, *, emit_log: bool = True) -> PostCallResponse:
     t0 = time.perf_counter()
     try:
-        chk = inspect_output(req.text, canary_token=req.canary_token)
+        chk = inspect_output(
+            req.text,
+            canary_token=req.canary_token,
+            validate_report_schema=req.validate_report_schema,
+            expected_severity=req.expected_severity,
+            check_ner=req.check_ner,
+        )
         if chk.blocked:
             res = PostCallResponse(
                 decision="block",
                 policy_action="Block",
-                http_status=403,
+                http_status=503 if chk.safe_fallback else 403,
                 rule_id=chk.rule_id,
                 event_name="llm.output_blocked",
                 violation_type=chk.violation_type,  # type: ignore[arg-type]
                 safe_text=None,
                 matched_patterns=chk.matched_patterns,
                 detected_entities=chk.detected_entities,
+                privacy_status="safe_fallback" if chk.safe_fallback else "sanitized",
                 latency_ms=round((time.perf_counter() - t0) * 1000, 3),
             )
         else:
@@ -183,15 +369,307 @@ def post_call(req: PostCallRequest) -> PostCallResponse:
             latency_ms=round((time.perf_counter() - t0) * 1000, 3),
         )
 
-    log_decision(
-        stage="post_call",
-        request_id=req.request_id,
-        service_id=req.service_id,
-        decision=res.decision,
-        rule_id=res.rule_id,
-        http_status=res.http_status,
-        matched_patterns=res.matched_patterns,
-        entity_counts=res.detected_entities,
-        latency_ms=res.latency_ms,
-    )
+    if emit_log:
+        log_decision(
+            stage="post_call",
+            request_id=req.request_id,
+            service_id=req.service_id,
+            decision=res.decision,
+            rule_id=res.rule_id,
+            http_status=res.http_status,
+            matched_patterns=res.matched_patterns,
+            entity_counts=res.detected_entities,
+            latency_ms=res.latency_ms,
+        )
     return res
+
+
+@app.post("/v1/pre-call", response_model=PreCallResponse)
+def pre_call(req: PreCallRequest) -> PreCallResponse:
+    return _evaluate_pre_call(req)
+
+
+@app.post("/v1/post-call", response_model=PostCallResponse)
+def post_call(req: PostCallRequest) -> PostCallResponse:
+    return _evaluate_post_call(req)
+
+
+@app.post(
+    "/beta/litellm_basic_guardrail_api",
+    response_model=LiteLLMGuardrailResponse,
+    response_model_exclude_none=True,
+)
+def litellm_basic_guardrail(body: LiteLLMGuardrailRequest) -> LiteLLMGuardrailResponse:
+    """LiteLLM Generic Guardrail API adapter (WatchNyang LiteLLM integration)."""
+    t0 = time.perf_counter()
+    req_id = body.litellm_call_id or body.litellm_trace_id
+    stage = "pre_call" if body.input_type == "request" else "post_call"
+
+    try:
+        if not body.texts:
+            log_decision(
+                stage=stage,
+                request_id=req_id,
+                service_id="watchnyang",
+                decision="allow",
+                rule_id=None,
+                http_status=200,
+                matched_patterns=[],
+                entity_counts={},
+                latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+            )
+            return LiteLLMGuardrailResponse(action="NONE")
+
+        if body.input_type == "request":
+            out_texts: list[str] = []
+            intervened = False
+            all_patterns: list[str] = []
+            merged_entities: dict[str, int] = {}
+            intervened_rule: str | None = None
+
+            for text in body.texts:
+                if not text:
+                    out_texts.append(text)
+                    continue
+                r = _evaluate_pre_call(
+                    PreCallRequest(request_id=req_id, service_id="watchnyang", text=text),
+                    emit_log=False,
+                )
+                # block 또는 LLM-05(DoS)는 외부 LLM 과금/지연 폭주 방지를 위해 BLOCKED 처리
+                if r.decision == "block" or (r.decision == "audit" and r.rule_id == "LLM-05"):
+                    log_decision(
+                        stage=stage,
+                        request_id=req_id,
+                        service_id="watchnyang",
+                        decision="block",
+                        rule_id=r.rule_id,
+                        http_status=r.http_status,
+                        matched_patterns=r.matched_patterns,
+                        entity_counts=r.masked_entities,
+                        latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+                    )
+                    return LiteLLMGuardrailResponse(
+                        action="BLOCKED",
+                        blocked_reason=r.rule_id or "BLOCKED",
+                    )
+
+                if r.masked_entities or (r.decision == "audit" and r.sanitized_text is not None):
+                    intervened = True
+                    intervened_rule = intervened_rule or r.rule_id
+                    all_patterns.extend(r.matched_patterns)
+                    for k, v in r.masked_entities.items():
+                        merged_entities[k] = merged_entities.get(k, 0) + v
+                    out_texts.append(r.sanitized_text if r.sanitized_text is not None else text)
+                else:
+                    out_texts.append(text)
+
+            elapsed = round((time.perf_counter() - t0) * 1000, 3)
+            log_decision(
+                stage=stage,
+                request_id=req_id,
+                service_id="watchnyang",
+                decision="audit" if intervened else "allow",
+                rule_id=intervened_rule,
+                http_status=200,
+                matched_patterns=all_patterns,
+                entity_counts=merged_entities,
+                latency_ms=elapsed,
+            )
+            if intervened:
+                return LiteLLMGuardrailResponse(action="GUARDRAIL_INTERVENED", texts=out_texts)
+            return LiteLLMGuardrailResponse(action="NONE")
+
+        # input_type == "response" -> Post-call Fail-Closed 검증
+        for text in body.texts:
+            r = _evaluate_post_call(
+                PostCallRequest(request_id=req_id, service_id="watchnyang", text=text),
+                emit_log=False,
+            )
+            if r.decision == "block":
+                log_decision(
+                    stage=stage,
+                    request_id=req_id,
+                    service_id="watchnyang",
+                    decision="block",
+                    rule_id=r.rule_id,
+                    http_status=r.http_status,
+                    matched_patterns=r.matched_patterns,
+                    entity_counts=r.detected_entities,
+                    latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+                )
+                return LiteLLMGuardrailResponse(
+                    action="BLOCKED",
+                    blocked_reason=r.rule_id or "LLM-03",
+                )
+
+        log_decision(
+            stage=stage,
+            request_id=req_id,
+            service_id="watchnyang",
+            decision="allow",
+            rule_id=None,
+            http_status=200,
+            matched_patterns=[],
+            entity_counts={},
+            latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+        )
+        return LiteLLMGuardrailResponse(action="NONE")
+    except Exception:
+        log_decision(
+            stage=stage,
+            request_id=req_id,
+            service_id="watchnyang",
+            decision="block",
+            rule_id="LLM-03",
+            http_status=503,
+            matched_patterns=["GUARDRAIL_INTERNAL_ERROR"],
+            entity_counts={},
+            latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+        )
+        return LiteLLMGuardrailResponse(action="BLOCKED", blocked_reason="GUARDRAIL_INTERNAL_ERROR")
+
+
+
+@app.post("/v1/pre-call", response_model=PreCallResponse)
+def pre_call(req: PreCallRequest) -> PreCallResponse:
+    return _evaluate_pre_call(req)
+
+
+@app.post("/v1/post-call", response_model=PostCallResponse)
+def post_call(req: PostCallRequest) -> PostCallResponse:
+    return _evaluate_post_call(req)
+
+
+@app.post(
+    "/beta/litellm_basic_guardrail_api",
+    response_model=LiteLLMGuardrailResponse,
+    response_model_exclude_none=True,
+)
+def litellm_basic_guardrail(body: LiteLLMGuardrailRequest) -> LiteLLMGuardrailResponse:
+    """LiteLLM Generic Guardrail API adapter (WatchNyang LiteLLM integration)."""
+    t0 = time.perf_counter()
+    req_id = body.litellm_call_id or body.litellm_trace_id
+    stage = "pre_call" if body.input_type == "request" else "post_call"
+
+    try:
+        if not body.texts:
+            log_decision(
+                stage=stage,
+                request_id=req_id,
+                service_id="watchnyang",
+                decision="allow",
+                rule_id=None,
+                http_status=200,
+                matched_patterns=[],
+                entity_counts={},
+                latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+            )
+            return LiteLLMGuardrailResponse(action="NONE")
+
+        if body.input_type == "request":
+            out_texts: list[str] = []
+            intervened = False
+            all_patterns: list[str] = []
+            merged_entities: dict[str, int] = {}
+            intervened_rule: str | None = None
+
+            for text in body.texts:
+                if not text:
+                    out_texts.append(text)
+                    continue
+                r = _evaluate_pre_call(
+                    PreCallRequest(request_id=req_id, service_id="watchnyang", text=text),
+                    emit_log=False,
+                )
+                # block 또는 LLM-05(DoS)는 외부 LLM 과금/지연 폭주 방지를 위해 BLOCKED 처리
+                if r.decision == "block" or (r.decision == "audit" and r.rule_id == "LLM-05"):
+                    log_decision(
+                        stage=stage,
+                        request_id=req_id,
+                        service_id="watchnyang",
+                        decision="block",
+                        rule_id=r.rule_id,
+                        http_status=r.http_status,
+                        matched_patterns=r.matched_patterns,
+                        entity_counts=r.masked_entities,
+                        latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+                    )
+                    return LiteLLMGuardrailResponse(
+                        action="BLOCKED",
+                        blocked_reason=r.rule_id or "BLOCKED",
+                    )
+
+                if r.masked_entities or (r.decision == "audit" and r.sanitized_text is not None):
+                    intervened = True
+                    intervened_rule = intervened_rule or r.rule_id
+                    all_patterns.extend(r.matched_patterns)
+                    for k, v in r.masked_entities.items():
+                        merged_entities[k] = merged_entities.get(k, 0) + v
+                    out_texts.append(r.sanitized_text if r.sanitized_text is not None else text)
+                else:
+                    out_texts.append(text)
+
+            elapsed = round((time.perf_counter() - t0) * 1000, 3)
+            log_decision(
+                stage=stage,
+                request_id=req_id,
+                service_id="watchnyang",
+                decision="audit" if intervened else "allow",
+                rule_id=intervened_rule,
+                http_status=200,
+                matched_patterns=all_patterns,
+                entity_counts=merged_entities,
+                latency_ms=elapsed,
+            )
+            if intervened:
+                return LiteLLMGuardrailResponse(action="GUARDRAIL_INTERVENED", texts=out_texts)
+            return LiteLLMGuardrailResponse(action="NONE")
+
+        # input_type == "response" -> Post-call Fail-Closed 검증
+        for text in body.texts:
+            r = _evaluate_post_call(
+                PostCallRequest(request_id=req_id, service_id="watchnyang", text=text),
+                emit_log=False,
+            )
+            if r.decision == "block":
+                log_decision(
+                    stage=stage,
+                    request_id=req_id,
+                    service_id="watchnyang",
+                    decision="block",
+                    rule_id=r.rule_id,
+                    http_status=r.http_status,
+                    matched_patterns=r.matched_patterns,
+                    entity_counts=r.detected_entities,
+                    latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+                )
+                return LiteLLMGuardrailResponse(
+                    action="BLOCKED",
+                    blocked_reason=r.rule_id or "LLM-03",
+                )
+
+        log_decision(
+            stage=stage,
+            request_id=req_id,
+            service_id="watchnyang",
+            decision="allow",
+            rule_id=None,
+            http_status=200,
+            matched_patterns=[],
+            entity_counts={},
+            latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+        )
+        return LiteLLMGuardrailResponse(action="NONE")
+    except Exception:
+        log_decision(
+            stage=stage,
+            request_id=req_id,
+            service_id="watchnyang",
+            decision="block",
+            rule_id="LLM-03",
+            http_status=503,
+            matched_patterns=["GUARDRAIL_INTERNAL_ERROR"],
+            entity_counts={},
+            latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+        )
+        return LiteLLMGuardrailResponse(action="BLOCKED", blocked_reason="GUARDRAIL_INTERNAL_ERROR")

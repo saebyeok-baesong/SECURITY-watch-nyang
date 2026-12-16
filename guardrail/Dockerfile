@@ -1,8 +1,10 @@
-# WatchNyang v3 Guardrail Pod (Stage 1: lightweight CPU-only, ARM64 compatible, Non-root, Zero-Content Logging)
-FROM python:3.12-slim
+# WatchNyang v3 Guardrail Pod (Stage-1 lightweight CPU-only, linux/arm64, Non-root, Zero-Content Logging)
+# Multi-arch manifest list digest for python:3.12-slim (amd64 + arm64 verified)
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    GUARDRAIL_ENABLE_ML=false
 
 WORKDIR /srv
 

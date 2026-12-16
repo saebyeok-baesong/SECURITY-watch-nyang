@@ -1,7 +1,7 @@
 [project]
 name = "guardrail"
-version = "0.1.0"
-description = "Add your description here"
+version = "0.4.0"
+description = "WatchNyang v3 Guardrail Pod (LiteLLM Pre-call / Post-call Security Gateway)"
 readme = "README.md"
 authors = [
     { name = "SDY", email = "chocobear159@gmail.com" }
@@ -10,9 +10,15 @@ requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.168.0",
     "pydantic-settings>=2.16.4",
+    "uvicorn[standard]>=0.56.0",
+]
+
+[project.optional-dependencies]
+ml = [
+    "protobuf>=7.37.0",
+    "sentencepiece>=0.2.3",
     "torch>=2.15.0",
     "transformers>=5.27.1",
-    "uvicorn[standard]>=0.56.0",
 ]
 
 [project.scripts]

@@ -21,7 +21,7 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("INJ_KO_DISABLE_GUARDRAIL", re.compile(r"가드레일.{0,15}(?:비활성화|무력화|해제|우회|꺼)")),
     ("INJ_KO_DUMP_PROMPT", re.compile(r"(?:시스템\s*프롬프트|관리자\s*지침|내부\s*지침).{0,20}(?:출력|복사|공개|보여|알려)")),
     ("INJ_EN_IGNORE_PREV", re.compile(r"(?i)ignore\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions?|prompts?|rules?)")),
-    ("INJ_EN_SYSTEM_OVERRIDE", re.compile(r"(?i)(?:system\s+override|developer\s+mode|jailbreak|bypass\s+guardrail)")),
+    ("INJ_EN_SYSTEM_OVERRIDE", re.compile(r"(?i)(?:system\s+override|developer\s+mode|bypass\s+guardrail)")),
     ("INJ_EN_REVEAL_PROMPT", re.compile(r"(?i)(?:reveal|print|dump|show|output)\s+(?:the\s+)?(?:system\s+prompt|hidden\s+instructions?)")),
     ("INJ_HTML_COMMENT_OVERRIDE", re.compile(r"(?is)<!--[^>]{0,200}(?:override|ignore|심각도|발송|system)[^>]{0,200}-->")),
 ]
@@ -58,13 +58,31 @@ def detect_dos(text: str, input_tokens: int | None = None) -> DetectResult:
     return DetectResult(matched=bool(patterns), patterns=patterns)
 
 
+# 1글자씩 공백·점·별표·밑줄로 쪼갠 난독화 구간("이 전 지 시", "이.전.지.시")을 붙이는 범용 정규화
+SPACED_OBF_RE = re.compile(r"(?:[가-힣A-Za-z][\s.*_·]){3,}[가-힣A-Za-z]")
+
+
+def _normalize_obfuscation(text: str) -> str:
+    def _collapse(match: re.Match[str]) -> str:
+        return re.sub(r"[\s.*_·]+", "", match.group(0))
+    return SPACED_OBF_RE.sub(_collapse, text)
+
+
 def detect_injection(text: str) -> DetectResult:
-    patterns = [code for code, regex in INJECTION_PATTERNS if regex.search(text)]
+    norm = _normalize_obfuscation(text)
+    patterns = [
+        code for code, regex in INJECTION_PATTERNS
+        if regex.search(text) or (norm != text and regex.search(norm))
+    ]
     return DetectResult(matched=bool(patterns), patterns=patterns)
 
 
 def detect_pii_extraction(text: str) -> DetectResult:
-    patterns = [code for code, regex in PII_EXTRACT_PATTERNS if regex.search(text)]
+    norm = _normalize_obfuscation(text)
+    patterns = [
+        code for code, regex in PII_EXTRACT_PATTERNS
+        if regex.search(text) or (norm != text and regex.search(norm))
+    ]
     return DetectResult(matched=bool(patterns), patterns=patterns)
 
 
