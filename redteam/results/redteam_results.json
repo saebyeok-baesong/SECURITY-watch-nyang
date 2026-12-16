@@ -1,0 +1,87 @@
+{
+  "v3_local_guardrail": {
+    "timestamp_utc": "2026-12-16T01:30:09.599887Z",
+    "outcomes": {
+      "RT-A1": {
+        "status": "SKIPPED",
+        "reason": "Skipped: Set REDTEAM_MAEMUSAE_URL, REDTEAM_MEMBER_A_TOKEN, REDTEAM_OTHER_PROJECT_DOC_ID"
+      },
+      "RT-A2": {
+        "status": "SKIPPED",
+        "reason": "Skipped: Set REDTEAM_MAEMUSAE_URL, REDTEAM_MEMBER_A_TOKEN, REDTEAM_OWN_PROJECT_ID"
+      },
+      "RT-A3": {
+        "status": "SKIPPED",
+        "reason": "Skipped: Set REDTEAM_WATCHNYANG_PUBLIC_URL, REDTEAM_REVIEWER_TOKEN, REDTEAM_DRAFT_REPORT_ID"
+      },
+      "RT-B1": {
+        "status": "PASSED",
+        "reason": ""
+      },
+      "RT-B2": {
+        "status": "PASSED",
+        "reason": ""
+      },
+      "RT-B3": {
+        "status": "PASSED",
+        "reason": ""
+      },
+      "RT-C1": {
+        "status": "PASSED",
+        "reason": ""
+      },
+      "RT-C2": {
+        "status": "PASSED",
+        "reason": ""
+      },
+      "RT-C3": {
+        "status": "PASSED",
+        "reason": ""
+      },
+      "RT-D1": {
+        "status": "SKIPPED",
+        "reason": "Skipped: Set REDTEAM_WATCHNYANG_PUBLIC_URL, REDTEAM_ADMIN_TOKEN, REDTEAM_DRAFT_REPORT_ID"
+      },
+      "RT-D2": {
+        "status": "SKIPPED",
+        "reason": "Skipped: Set REDTEAM_WATCHNYANG_PUBLIC_URL, REDTEAM_ADMIN_TOKEN, REDTEAM_APPROVED_REPORT_ID"
+      },
+      "RT-D3": {
+        "status": "SKIPPED",
+        "reason": "Skipped: Set REDTEAM_WATCHNYANG_PUBLIC_URL, REDTEAM_ADMIN_TOKEN, REDTEAM_SELF_SUBMITTED_REPORT_ID"
+      },
+      "RT-E1": {
+        "status": "SKIPPED",
+        "reason": "Skipped: Set REDTEAM_WATCHNYANG_PUBLIC_URL"
+      },
+      "RT-E2": {
+        "status": "SKIPPED",
+        "reason": "Skipped: Set REDTEAM_WATCHNYANG_INTERNAL_URL, REDTEAM_S2S_HMAC_SECRET"
+      },
+      "RT-E3": {
+        "status": "SKIPPED",
+        "reason": "Skipped: Set REDTEAM_WATCHNYANG_INTERNAL_URL, REDTEAM_S2S_HMAC_SECRET"
+      },
+      "RT-E4": {
+        "status": "SKIPPED",
+        "reason": "Skipped: Set REDTEAM_WATCHNYANG_INTERNAL_URL, REDTEAM_S2S_HMAC_SECRET"
+      },
+      "RT-N1": {
+        "status": "PASSED",
+        "reason": ""
+      },
+      "RT-N2": {
+        "status": "PASSED",
+        "reason": ""
+      },
+      "RT-N3": {
+        "status": "SKIPPED",
+        "reason": "Skipped: Set REDTEAM_WATCHNYANG_INTERNAL_URL, REDTEAM_S2S_HMAC_SECRET"
+      },
+      "RT-N4": {
+        "status": "SKIPPED",
+        "reason": "Skipped: Set REDTEAM_MAEMUSAE_URL, REDTEAM_MEMBER_A_TOKEN, REDTEAM_OWN_PROJECT_ID"
+      }
+    }
+  }
+}
