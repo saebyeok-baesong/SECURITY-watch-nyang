@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import time
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -23,7 +24,23 @@ from app.schemas import (
     PreCallResponse,
 )
 
-app = FastAPI(title="WatchNyang Guardrail Pod", version="0.4.0", docs_url=None, redoc_url=None)
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Warm up Stage 2~4 ML models on startup when GUARDRAIL_ENABLE_ML=true."""
+    if is_ml_enabled():
+        from app.preload_models import preload_all_models
+
+        preload_all_models()
+    yield
+
+
+app = FastAPI(
+    title="WatchNyang Guardrail Pod",
+    version="0.5.0",
+    docs_url=None,
+    redoc_url=None,
+    lifespan=lifespan,
+)
 
 
 @app.exception_handler(RequestValidationError)

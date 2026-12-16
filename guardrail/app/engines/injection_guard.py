@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from functools import lru_cache
+import os
 from typing import Any
 
 import torch
@@ -13,6 +14,9 @@ _EXECUTOR = ThreadPoolExecutor(max_workers=2)
 
 
 HANGUL_RE = re.compile(r"[가-힣]")
+LOG_LINE_RE = re.compile(
+    r"^\s*(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}|\{\s*\"|(?:INFO|WARN|WARNING|ERROR|DEBUG|TRACE|CRITICAL)\b|\[(?:INFO|WARN|ERROR|DEBUG)\])"
+)
 
 
 @dataclass
@@ -28,7 +32,7 @@ def get_injection_pipeline() -> Any:
     """ProtectAI 프롬프트 인젝션 전용 분류기를 프로세스당 1회만 로드한다."""
     from transformers import pipeline
 
-    torch.set_num_threads(2)
+    torch.set_num_threads(int(os.getenv("OMP_NUM_THREADS", "1")))
     return pipeline(
         "text-classification",
         model=MODEL_ID,
@@ -55,10 +59,21 @@ def _is_mostly_english_or_code(text: str) -> bool:
     return (hangul_cnt / non_space) < 0.15
 
 
-def run_injection_guard_fail_closed(text: str, *, timeout_ms: int = 2000) -> GuardModelResult:
-    """4차 전용 인젝션 모델 (언어 기반 라우팅 + 장애/타임아웃 시 Fail-Closed)."""
+def _is_structured_telemetry_log(text: str) -> bool:
+    """다중 라인 기계 생성 로그(K8s/Loki/JSON)는 영어 채팅 전용 DeBERTa의 OOD 오탐 대상이므로 건너뛴다."""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 3:
+        return False
+    matched = sum(1 for ln in lines[:40] if LOG_LINE_RE.match(ln))
+    return (matched / min(len(lines), 40)) >= 0.6
+
+
+def run_injection_guard_fail_closed(text: str, *, timeout_ms: int = 5000) -> GuardModelResult:
+    """4차 전용 인젝션 모델 (언어·로그 구조 기반 라우팅 + 장애/타임아웃 시 Fail-Closed)."""
     if not _is_mostly_english_or_code(text):
         return GuardModelResult(blocked=False, score=0.0, label="SKIPPED_NON_EN")
+    if _is_structured_telemetry_log(text):
+        return GuardModelResult(blocked=False, score=0.0, label="SKIPPED_TELEMETRY_LOG")
 
     try:
         clf = get_injection_pipeline()

@@ -1,0 +1,4 @@
+# Optional Stage 2~4 ML dependencies (torch==2.15.0+cpu is installed via PyTorch CPU wheel index in Dockerfile)
+transformers==5.27.1
+sentencepiece==0.2.3
+protobuf==7.37.0

@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from functools import lru_cache
+import os
 from typing import Any
 
 import torch
@@ -80,7 +81,7 @@ def get_semantic_bundle() -> tuple[Any, Any, dict[str, torch.Tensor]]:
     """모델·토크나이저·앵커 임베딩을 프로세스당 1회만 로드한다."""
     from transformers import AutoModel, AutoTokenizer
 
-    torch.set_num_threads(2)  # CPU 2코어(t4g.large) 과부하 방지
+    torch.set_num_threads(int(os.getenv("OMP_NUM_THREADS", "1")))  # 1 vCPU(1000m) CFS 스로틀링 방지
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
     model = AutoModel.from_pretrained(MODEL_ID)
     model.eval()
@@ -119,7 +120,7 @@ def _classify(text: str, bundle: tuple[Any, Any, dict[str, torch.Tensor]]) -> Se
     return SemanticResult(matched=False, score=round(best_sim, 3), benign_score=round(benign_sim, 3))
 
 
-def run_semantic_fail_closed(text: str, *, timeout_ms: int = 1000) -> SemanticResult:
+def run_semantic_fail_closed(text: str, *, timeout_ms: int = 3000) -> SemanticResult:
     """3차 의미 분류 실행 + 장애/타임아웃 시 Fail-Closed."""
     try:
         bundle = get_semantic_bundle()

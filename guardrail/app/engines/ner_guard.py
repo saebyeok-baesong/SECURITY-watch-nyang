@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass, field
 from functools import lru_cache
+import os
 import re
 from typing import Any
 
@@ -15,6 +16,7 @@ LABEL_CONFIG: dict[str, tuple[str, float]] = {
 
 # 이미 비식별화된 태그/토큰 영역 보호
 PROTECTED_SPAN_RE = re.compile(r"\[[A-Z0-9_]+\]|(?:usr_tok|ip_tok|res_tok|login_h)_[A-Za-z0-9_-]+")
+HANGUL_RE = re.compile(r"[가-힣]")
 
 # LC(시/군/구) 직후에 붙는 도로명/번지("테헤란로 123", "판교역로 235") 스팬 확장용
 ROAD_SUFFIX_RE = re.compile(r"^(?:\s+[가-힣0-9]{1,12}(?:시|군|구|읍|면|동|가|로|길))+(?:\s+\d{1,5}(?:-\d{1,5})?)?")
@@ -45,13 +47,15 @@ class NerResult:
 @lru_cache(maxsize=1)
 def get_ner_pipeline() -> Any:
     """허깅페이스 KoELECTRA NER 모델을 프로세스당 1회만 로드한다."""
+    import torch
     from transformers import pipeline
 
+    torch.set_num_threads(int(os.getenv("OMP_NUM_THREADS", "1")))
     return pipeline(
         "ner",
         model=MODEL_ID,
         aggregation_strategy="simple",
-        device=-1,  # CPU 강제 (ARM64 t4g.large 호환)
+        device=-1,  # CPU 강제 (ARM64 Graviton 호환)
     )
 
 
@@ -59,9 +63,28 @@ def _overlaps(start: int, end: int, ranges: list[tuple[int, int]]) -> bool:
     return any(not (end <= s or start >= e) for s, e in ranges)
 
 
+def _predict_ner_chunked(text: str, nlp: Any, *, chunk_chars: int = 800, max_chunks: int = 8) -> list[dict[str, Any]]:
+    """512토큰 초과 긴 운영 로그에서도 텐서 길이 오류 없이 NER을 안전하게 분할 실행한다."""
+    if len(text) <= chunk_chars:
+        return list(nlp(text))
+    preds: list[dict[str, Any]] = []
+    offset = 0
+    chunks_run = 0
+    while offset < len(text) and chunks_run < max_chunks:
+        chunk = text[offset : offset + chunk_chars]
+        for ent in nlp(chunk):
+            ent_copy = dict(ent)
+            ent_copy["start"] = int(ent["start"]) + offset
+            ent_copy["end"] = int(ent["end"]) + offset
+            preds.append(ent_copy)
+        offset += chunk_chars
+        chunks_run += 1
+    return preds
+
+
 def _apply_koelectra_ner(text: str, nlp: Any) -> tuple[str, dict[str, int]]:
     protected = [(m.start(), m.end()) for m in PROTECTED_SPAN_RE.finditer(text)]
-    raw_preds = nlp(text)
+    raw_preds = _predict_ner_chunked(text, nlp)
 
     spans: list[tuple[int, int, str]] = []
     for item in raw_preds:
@@ -112,8 +135,12 @@ def _apply_koelectra_ner(text: str, nlp: Any) -> tuple[str, dict[str, int]]:
     return cleaned, counts
 
 
-def run_ner_fail_closed(text: str, *, timeout_ms: int = 1000) -> NerResult:
+def run_ner_fail_closed(text: str, *, timeout_ms: int = 3000) -> NerResult:
     """2차 KoELECTRA NER 실행 + 모델 장애/타임아웃 시 Fail-Closed(safe_fallback)."""
+    # 한글이 전혀 없는 순수 영문/코드/K8s 로그는 한국어 NER 호출을 생략해 1 vCPU 지연을 방지
+    if not HANGUL_RE.search(text):
+        return NerResult(sanitized_text=text, masked_entities={}, safe_fallback=False)
+
     try:
         nlp = get_ner_pipeline()
     except Exception:
