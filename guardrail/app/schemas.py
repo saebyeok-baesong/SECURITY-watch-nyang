@@ -92,33 +92,3 @@ class LiteLLMGuardrailResponse(BaseModel):
     action: LiteLLMAction
     texts: list[str] | None = None
     blocked_reason: str | None = None
-
-
-
-# LiteLLM Generic Guardrail API contract (POST /beta/litellm_basic_guardrail_api)
-LiteLLMInputType = Literal["request", "response"]
-LiteLLMAction = Literal["NONE", "GUARDRAIL_INTERVENED", "BLOCKED"]
-
-
-class LiteLLMRequestData(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    user_api_key_hash: str | None = None
-    user_api_key_alias: str | None = None
-    user_api_key_team_id: str | None = None
-
-
-class LiteLLMGuardrailRequest(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    texts: list[BoundedText] = Field(default_factory=list, max_length=MAX_TEXTS_COUNT)
-    input_type: LiteLLMInputType
-    request_data: LiteLLMRequestData = Field(default_factory=LiteLLMRequestData)
-    litellm_call_id: str | None = None
-    litellm_trace_id: str | None = None
-
-
-class LiteLLMGuardrailResponse(BaseModel):
-    action: LiteLLMAction
-    texts: list[str] | None = None
-    blocked_reason: str | None = None

@@ -5,8 +5,18 @@ from __future__ import annotations
 import os
 
 DEFAULT_ALLOWED_DOMAINS = frozenset({"ops.watchnyang.click", "maemusae.watchnyang.click"})
-MAX_TEXT_LENGTH = 65536  # 64KB per text field (protects sync worker threadpool)
+MAX_TEXT_LENGTH = int(os.getenv("GUARDRAIL_MAX_TEXT_LENGTH", str(1_048_576)))  # 1 MiB OOM safety cap
 MAX_TEXTS_COUNT = 64
+
+
+def get_max_input_tokens() -> int:
+    """Return optional token-length DoS threshold (0 = disabled by default for long Ops logs)."""
+    raw = os.getenv("GUARDRAIL_MAX_INPUT_TOKENS", "0").strip()
+    try:
+        val = int(raw)
+        return max(val, 0)
+    except ValueError:
+        return 0
 
 
 def is_ml_enabled() -> bool:
