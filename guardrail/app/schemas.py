@@ -92,3 +92,30 @@ class LiteLLMGuardrailResponse(BaseModel):
     action: LiteLLMAction
     texts: list[str] | None = None
     blocked_reason: str | None = None
+
+
+# Log ingestion sanitization contract (POST /v1/sanitize-logs)
+LogSanitizeMode = Literal["fast", "deep"]
+
+
+class LogSanitizeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str | None = None
+    service_id: str = Field(default="ops-api")
+    mode: LogSanitizeMode = "fast"
+    detect_threats: bool = True
+    texts: list[BoundedText] = Field(..., max_length=MAX_TEXTS_COUNT)
+
+
+class LogSanitizeItem(BaseModel):
+    sanitized_text: str
+    secrets_found: list[str] = Field(default_factory=list)
+    masked_entities: dict[str, int] = Field(default_factory=dict)
+    threat_flags: list[str] = Field(default_factory=list)
+    privacy_status: Literal["sanitized", "safe_fallback"] = "sanitized"
+
+
+class LogSanitizeResponse(BaseModel):
+    results: list[LogSanitizeItem] = Field(default_factory=list)
+    latency_ms: float = 0.0

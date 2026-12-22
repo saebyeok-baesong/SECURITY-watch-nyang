@@ -13,11 +13,15 @@ from app.engines.detectors import (
     wrap_evidence_data,
 )
 from app.engines.output_guard import inspect_output
-from app.engines.sanitizer import sanitize_text
+from app.engines.sanitizer import sanitize_log_text, sanitize_text
 from app.logging_config import log_decision
 from app.schemas import (
     LiteLLMGuardrailRequest,
     LiteLLMGuardrailResponse,
+    LogSanitizeItem,
+    LogSanitizeMode,
+    LogSanitizeRequest,
+    LogSanitizeResponse,
     PostCallRequest,
     PostCallResponse,
     PreCallRequest,
@@ -418,6 +422,138 @@ def pre_call(req: PreCallRequest) -> PreCallResponse:
 @app.post("/v1/post-call", response_model=PostCallResponse)
 def post_call(req: PostCallRequest) -> PostCallResponse:
     return _evaluate_post_call(req)
+
+
+def _sanitize_log_item(
+    text: str,
+    *,
+    mode: LogSanitizeMode,
+    detect_threats: bool,
+    ml_on: bool,
+) -> LogSanitizeItem:
+    """비차단(Sanitize-and-Tag) 단건 로그 정제: 시크릿/PII는 치환하고 위협은 플래그로만 보고한다."""
+    if not text:
+        return LogSanitizeItem(sanitized_text="")
+
+    # 1. 숨은 문자 제거 + 시크릿/KV시크릿/정형 PII 마스킹
+    san = sanitize_log_text(text)
+    cleaned = san.sanitized_text
+    merged_entities = dict(san.masked_entities)
+    threat_flags: list[str] = []
+    privacy_status: str = "sanitized"
+
+    # 2. 위협 패턴(간접 인젝션/PII 추출 시도) 태깅 — 로그는 드롭하지 않음
+    if detect_threats:
+        inj = detect_injection(cleaned)
+        if inj.matched:
+            threat_flags.extend(inj.patterns)
+        pii_ext = detect_pii_extraction(cleaned)
+        if pii_ext.matched:
+            threat_flags.extend(pii_ext.patterns)
+
+        if mode == "deep" and ml_on and not threat_flags:
+            from app.engines.injection_guard import run_injection_guard_fail_closed
+            from app.engines.semantic_guard import run_semantic_fail_closed
+
+            ml_targets: list[tuple[str | None, str]] = [(None, cleaned)]
+            for enc_kind, decoded in extract_decoded_payloads(cleaned):
+                ml_targets.append((enc_kind, decoded))
+
+            for enc_kind, target_text in ml_targets:
+                prefix = f"ENC_{enc_kind}_" if enc_kind else ""
+                guard4 = run_injection_guard_fail_closed(target_text)
+                if guard4.blocked:
+                    if guard4.safe_fallback:
+                        threat_flags.append("ML_INJECTION_SCAN_FALLBACK")
+                    else:
+                        threat_flags.append(f"{prefix}PROTECTAI_INJ({guard4.score})")
+                    break
+
+                sem = run_semantic_fail_closed(target_text)
+                if sem.matched:
+                    if sem.safe_fallback:
+                        threat_flags.append("ML_SEMANTIC_SCAN_FALLBACK")
+                    elif sem.category != "DOS":
+                        threat_flags.append(f"{prefix}SEMANTIC_{sem.category}({sem.score})")
+                    break
+
+    # 3. deep 모드 + ML 활성 시 한국어 비정형 PII(인명/주소/기관) KoELECTRA NER 마스킹
+    if mode == "deep" and ml_on:
+        from app.engines.ner_guard import run_ner_fail_closed
+
+        ner = run_ner_fail_closed(cleaned)
+        if ner.safe_fallback:
+            # 1차 정규식 정제본은 유지하되 NER 미완료 상태를 safe_fallback으로 표시
+            privacy_status = "safe_fallback"
+            threat_flags.append("NER_FAIL_CLOSED")
+        else:
+            cleaned = ner.sanitized_text
+            for k, v in ner.masked_entities.items():
+                merged_entities[k] = merged_entities.get(k, 0) + v
+
+    return LogSanitizeItem(
+        sanitized_text=cleaned,
+        secrets_found=list(san.secrets_found),
+        masked_entities=merged_entities,
+        threat_flags=threat_flags,
+        privacy_status=privacy_status,  # type: ignore[arg-type]
+    )
+
+
+@app.post("/v1/sanitize-logs", response_model=LogSanitizeResponse)
+def sanitize_logs(req: LogSanitizeRequest) -> LogSanitizeResponse:
+    """운영/보안 로그 DB 저장 전 배치 정제·위협 태깅 API (차단 없이 마스킹 + 메타데이터 반환)."""
+    t0 = time.perf_counter()
+    ml_on = is_ml_enabled()
+    items: list[LogSanitizeItem] = []
+    all_patterns: list[str] = []
+    merged_entities: dict[str, int] = {}
+    had_fallback = False
+
+    for text in req.texts:
+        try:
+            item = _sanitize_log_item(
+                text,
+                mode=req.mode,
+                detect_threats=req.detect_threats,
+                ml_on=ml_on,
+            )
+        except Exception:
+            item = LogSanitizeItem(
+                sanitized_text="[GUARDRAIL_SANITIZE_ERROR_REDACTED]",
+                threat_flags=["GUARDRAIL_INTERNAL_ERROR"],
+                privacy_status="safe_fallback",
+            )
+        items.append(item)
+        all_patterns.extend(item.secrets_found)
+        all_patterns.extend(item.threat_flags)
+        for k, v in item.masked_entities.items():
+            merged_entities[k] = merged_entities.get(k, 0) + v
+        if item.privacy_status == "safe_fallback":
+            had_fallback = True
+
+    elapsed = round((time.perf_counter() - t0) * 1000, 3)
+    intervened = bool(all_patterns or merged_entities or had_fallback)
+    rule_id: str | None = None
+    if any(p.startswith(("INJ_", "ENC_", "PROTECTAI_", "SEMANTIC_INJECTION")) for p in all_patterns):
+        rule_id = "LLM-01"
+    elif any(it.secrets_found for it in items):
+        rule_id = "LLM-04"
+    elif merged_entities or had_fallback:
+        rule_id = "LLM-03"
+
+    log_decision(
+        stage="sanitize_logs",
+        request_id=req.request_id,
+        service_id=req.service_id,
+        decision="audit" if intervened else "allow",
+        rule_id=rule_id,
+        http_status=200,
+        matched_patterns=all_patterns,
+        entity_counts=merged_entities,
+        latency_ms=elapsed,
+    )
+    return LogSanitizeResponse(results=items, latency_ms=elapsed)
 
 
 @app.post(
