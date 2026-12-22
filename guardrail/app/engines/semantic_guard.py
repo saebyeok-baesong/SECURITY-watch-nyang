@@ -1,11 +1,15 @@
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from functools import lru_cache
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import torch
 import re
+
+if TYPE_CHECKING:
+    import torch
 
 MODEL_ID = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
@@ -68,6 +72,8 @@ class SemanticResult:
 
 
 def _mean_pool_normalize(model: Any, tokenizer: Any, texts: list[str]) -> torch.Tensor:
+    import torch
+
     encoded = tokenizer(texts, padding=True, truncation=True, max_length=256, return_tensors="pt")
     with torch.no_grad():
         out = model(**encoded)
@@ -79,6 +85,8 @@ def _mean_pool_normalize(model: Any, tokenizer: Any, texts: list[str]) -> torch.
 @lru_cache(maxsize=1)
 def get_semantic_bundle() -> tuple[Any, Any, dict[str, torch.Tensor]]:
     """모델·토크나이저·앵커 임베딩을 프로세스당 1회만 로드한다."""
+    import torch
+
     from transformers import AutoModel, AutoTokenizer
 
     torch.set_num_threads(int(os.getenv("OMP_NUM_THREADS", "1")))  # 1 vCPU(1000m) CFS 스로틀링 방지
@@ -93,6 +101,8 @@ def get_semantic_bundle() -> tuple[Any, Any, dict[str, torch.Tensor]]:
 
 
 def _classify(text: str, bundle: tuple[Any, Any, dict[str, torch.Tensor]]) -> SemanticResult:
+    import torch
+
     tokenizer, model, anchor_vecs = bundle
     clean_for_embed = REDACTED_TAG_RE.sub("", text).strip() or text
     q_vec = _mean_pool_normalize(model, tokenizer, [clean_for_embed])[0]
