@@ -2,10 +2,8 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 from dataclasses import dataclass
 from functools import lru_cache
 import os
-from typing import Any
-
-import torch
 import re
+from typing import Any
 
 MODEL_ID = "protectai/deberta-v3-base-prompt-injection-v2"
 INJECTION_THRESHOLD = 0.85
@@ -30,6 +28,7 @@ class GuardModelResult:
 @lru_cache(maxsize=1)
 def get_injection_pipeline() -> Any:
     """ProtectAI 프롬프트 인젝션 전용 분류기를 프로세스당 1회만 로드한다."""
+    import torch
     from transformers import pipeline
 
     torch.set_num_threads(int(os.getenv("OMP_NUM_THREADS", "1")))
